@@ -155,8 +155,18 @@ export interface ActivityStep {
   id: string;
   stepId: string;
   ordinal: number;
-  status: "pending" | "running" | "succeeded" | "skipped" | "failed" | "timed_out";
+  status:
+    | "pending"
+    | "running"
+    | "waiting"
+    | "succeeded"
+    | "skipped"
+    | "failed"
+    | "timed_out"
+    | "cancelled";
   failureReason: string | null;
+  /** The outcome a version 2 step took its transition on; null for version 1 steps. */
+  outcome: string | null;
   startedAt: Date | null;
   completedAt: Date | null;
   /** What the step reported, or null when it reported nothing. */

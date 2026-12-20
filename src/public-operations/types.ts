@@ -2,6 +2,7 @@ import type { ApiKeyScope } from "../auth/api-key-contract.js";
 import type { HubBundleFile } from "../config/bundle.js";
 import type { TriggerRunRecord } from "../db/types.js";
 import type { DeploymentProjectResolution } from "../project-deployments/index.js";
+import type { TriggerDispatchOutcome } from "../triggers/index.js";
 
 export interface PublicAuthorization {
   kind: "apiKey" | "cliCredential";
@@ -99,7 +100,15 @@ export type DispatchManualRunResult =
       providerEventReceiptId: string;
       triggerRunId: string;
       configuredTriggerName: string;
-      workflowStatus: "running" | "succeeded" | "failed" | "timed_out";
+      workflowStatus:
+        | "queued"
+        | "running"
+        | "waiting"
+        | "paused"
+        | "succeeded"
+        | "failed"
+        | "timed_out"
+        | "cancelled";
     }
   | { status: "project_not_found" }
   | { status: "actor_forbidden" }
@@ -115,6 +124,7 @@ export type DispatchManualRunResult =
       issues: readonly DomainIssue[];
     }
   | { status: "dispatch_conflict" }
+  | { status: "subject_run_active" }
   | InfrastructureUnavailable;
 
 export type IssueEnrollmentTokenResult =
@@ -156,7 +166,7 @@ export interface PublicTrigger {
   id: string;
   name: string;
   enabled: boolean;
-  format: "single_run" | "legacy_multistep";
+  format: "single_run" | "legacy_multistep" | "workflow_v2";
   yaml: string;
 }
 
@@ -266,5 +276,5 @@ export interface PublicOperationCapabilities {
     deliveryId: string;
     receivedAt: Date;
     payload: unknown;
-  }): Promise<{ providerEventReceiptId: string } | void>;
+  }): Promise<TriggerDispatchOutcome | void>;
 }

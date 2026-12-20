@@ -8,18 +8,19 @@ import {
   verifyAgentExecutionCompletionToken,
 } from "../agent-executions/completion-token.js";
 import { createHash, randomUUID } from "node:crypto";
-import type {
-  AgentExecutionRecord,
-  AgentExecutionHubFinishExecutionStatus,
-  Database,
-  DaemonRecord,
-  HubAction,
-  TransitionAgentExecutionFields,
-  TransitionAgentExecutionResult,
-  AcceptedTriggerRunRecord,
-  TriggerRunRecord,
-  WorkflowDeadlineKind,
-  WorkflowAgentCompletionInput,
+import {
+  hubActionForFailedExecution,
+  type AgentExecutionRecord,
+  type AgentExecutionHubFinishExecutionStatus,
+  type Database,
+  type DaemonRecord,
+  type HubAction,
+  type TransitionAgentExecutionFields,
+  type TransitionAgentExecutionResult,
+  type AcceptedTriggerRunRecord,
+  type TriggerRunRecord,
+  type WorkflowDeadlineKind,
+  type WorkflowAgentCompletionInput,
 } from "../db/types.js";
 import {
   DEFAULT_STARTUP_TIMEOUT_MS,
@@ -248,7 +249,19 @@ export class DaemonDispatchLifecycle {
   }
 
   async notifyWorkflowRunTerminal(run: TriggerRunRecord): Promise<TriggerProviderReactionState> {
-    if (run.outcome !== "accepted" || run.status === "running") return null;
+    if (
+      run.outcome !== "accepted" ||
+      run.status === "running" ||
+      run.status === "queued" ||
+      run.status === "waiting" ||
+      run.status === "paused"
+    ) {
+      return null;
+    }
+    // Superseded / user-cancelled runs stay silent; whole-run timeouts still notify failure.
+    if (run.status === "cancelled" && run.failureReason !== "whole_run_timeout") {
+      return run.reactionState;
+    }
     const provider = this.findProviderForTriggerContext(run.triggerContext);
     if (provider === undefined) return run.reactionState;
     if (run.status === "succeeded") {
@@ -1101,6 +1114,60 @@ export class DaemonDispatchLifecycle {
     );
   }
 
+  /**
+   * Stops the unfinished executions a person asked to stop from the provider: each fails with
+   * `reason`, which interrupts its agent through the usual hub action. `projectId`, when given,
+   * limits the scan to one project.
+   *
+   * `matches` selects on the work's trigger/output context or on its workflow run id, which is
+   * resolved through the execution's step run (null outside a workflow run).
+   */
+  async stopAgentExecutions(input: {
+    projectId?: string;
+    reason: string;
+    matches: (work: {
+      outputContext: unknown;
+      triggerContext?: unknown;
+      triggerRunId: string | null;
+    }) => boolean;
+  }): Promise<{ executions: AgentExecutionRecord[] }> {
+    const inProject = (execution: AgentExecutionRecord) =>
+      input.projectId === undefined || execution.projectId === input.projectId;
+    const matching = async (candidates: readonly AgentExecutionRecord[]) =>
+      (
+        await Promise.all(
+          candidates.filter(inProject).map(async (execution) =>
+            input.matches({
+              outputContext: execution.outputContext,
+              triggerContext: execution.triggerContext,
+              triggerRunId: await this.triggerRunIdOf(execution),
+            })
+              ? execution
+              : undefined,
+          ),
+        )
+      ).filter((execution) => execution !== undefined);
+
+    const executions = await matching(await this.options.database.findPendingAgentExecutions());
+    const stopped = await Promise.all(
+      executions.map(async (execution) => {
+        await this.waitForPendingStreamHandlers(execution.id);
+        return this.failAgentExecution(execution.id, input.reason);
+      }),
+    );
+    // A failed daemon control leaves the stopped execution's interrupt pending, and the scan
+    // above no longer sees a terminal execution. Pressing stop again redrives that interrupt.
+    const pendingHubActions = await matching(await this.options.database.findPendingHubActions());
+    await Promise.all(pendingHubActions.map((execution) => this.reconcileHubAction(execution)));
+    return { executions: stopped.filter((execution) => execution !== undefined) };
+  }
+
+  private async triggerRunIdOf(execution: AgentExecutionRecord): Promise<string | null> {
+    if (execution.workflowStepRunId === null) return null;
+    const step = await this.options.database.findWorkflowStepRunById(execution.workflowStepRunId);
+    return step?.triggerRunId ?? null;
+  }
+
   private async startAgentExecution(executionId: string): Promise<void> {
     const alreadyStarted = this.startedExecutions.has(executionId);
     this.startedExecutions.add(executionId);
@@ -1910,9 +1977,9 @@ function deriveHubAction(
   execution: AgentExecutionRecord,
   status: "succeeded" | "failed",
 ): HubAction | null {
+  if (status === "failed") return hubActionForFailedExecution(execution);
   if (execution.daemonId === null) return null;
-  if (execution.launchIntent?.autoArchive === true) return "archive";
-  return status === "failed" ? "interrupt" : null;
+  return execution.launchIntent?.autoArchive === true ? "archive" : null;
 }
 
 function isInterruptedAgentState(state: { status: AgentStatus }): boolean {
@@ -1981,7 +2048,7 @@ async function buildCreateAgentOptions(
       ? {}
       : { providerOptions: structuredClone(intent.agent.options) }),
     cwd: intent.environment.cwd,
-    env: buildAgentEnv(intent, materializedEnv),
+    env: { ...materializedEnv },
     mcpServers: {
       hub: buildExecutionCapabilityMcpServer(hubExecutionEnv),
     },
@@ -2017,18 +2084,6 @@ export function executionWorkspaceTitle(
   const title =
     authored.length > 0 ? authored : `Hub · ${intent.triggerName} · ${executionId.slice(0, 8)}`;
   return title.slice(0, MAX_EXPLICIT_AGENT_TITLE_CHARS).trim();
-}
-
-function buildAgentEnv(
-  intent: LaunchMachineIntent,
-  materializedEnv: Readonly<Record<string, string>>,
-): Record<string, string> {
-  return {
-    ...materializedEnv,
-    PASEO_AGENT_PROVIDER: intent.agent.provider,
-    ...(intent.agent.mode === undefined ? {} : { PASEO_AGENT_MODE: intent.agent.mode }),
-    PASEO_HUB_CONFIG_JSON: JSON.stringify(intent.hubConfig),
-  };
 }
 
 function optionalDeliveryId(triggerContext: unknown): { deliveryId?: string } {

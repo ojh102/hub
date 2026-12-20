@@ -44,7 +44,7 @@ const UNMATCHED_PREDICATE = `receipts.dropped_reason in ('no_project_route', 'no
  * Rank by how much a run asks of the reader, so the default descending sort puts busy runs first,
  * then the ways a run can end badly, then the runs that need nothing.
  */
-const STATUS_ORDER = `array_position(array['succeeded', 'rejected', 'timed_out', 'failed', 'running']::text[], runs.status)`;
+const STATUS_ORDER = `array_position(array['succeeded', 'rejected', 'timed_out', 'failed', 'cancelled', 'paused', 'waiting', 'running', 'queued']::text[], runs.status)`;
 
 const RUN_DURATION_MS = `(extract(epoch from (coalesce(runs.completed_at, $NOW) - runs.created_at)) * 1000)::bigint`;
 
@@ -289,7 +289,7 @@ export class ActivityRepository implements ActivityStore {
     );
     if (row === undefined) return undefined;
     const steps = await this.runtime.query<StepRow>(
-      `select steps.id, steps.step_id, steps.ordinal, steps.status, steps.failure_reason,
+      `select steps.id, steps.step_id, steps.ordinal, steps.status, steps.failure_reason, steps.outcome,
               steps.started_at, steps.completed_at,
               ${previewColumns("output_printed", "output")},
               executions.id as execution_id, executions.daemon_agent_id,
@@ -423,10 +423,14 @@ export class ActivityRepository implements ActivityStore {
     const count = (status: RunStatus) => counts.get(status) ?? 0;
     return {
       statuses: {
+        queued: count("queued"),
         running: count("running"),
+        waiting: count("waiting"),
+        paused: count("paused"),
         succeeded: count("succeeded"),
         failed: count("failed"),
         timed_out: count("timed_out"),
+        cancelled: count("cancelled"),
         rejected: count("rejected"),
       },
       triggers: triggers.rows.map((row) => ({
@@ -675,6 +679,7 @@ interface StepRow extends Record<string, unknown> {
   ordinal: number;
   status: ActivityStep["status"];
   failure_reason: string | null;
+  outcome: string | null;
   started_at: Date | null;
   completed_at: Date | null;
   output_preview: string | null;
@@ -698,6 +703,7 @@ function toStep(row: StepRow): ActivityStep {
     ordinal: row.ordinal,
     status: row.status,
     failureReason: row.failure_reason,
+    outcome: row.outcome,
     startedAt: row.started_at,
     completedAt: row.completed_at,
     output:

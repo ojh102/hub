@@ -4,16 +4,18 @@ import type { ProviderEventDropReasonCode } from "../triggers/drop-reason.js";
 import type { ActivityProvider, ActivityRange, RunStatus } from "./query-contract.js";
 import { PAYLOAD_PREVIEW_CHARACTERS } from "./store.js";
 
-/** How a run's state reads wherever a run is shown: green done, red ended badly, grey busy. */
+/** How a run's state reads wherever a run is shown: green done, red ended badly, amber waiting, grey active/cancelled. */
 export function runStatusTone(status: RunStatus): StatusTone {
   if (status === "succeeded") return "success";
-  if (status === "running") return "neutral";
+  if (status === "waiting" || status === "paused") return "warning";
+  if (status === "running" || status === "queued" || status === "cancelled") return "neutral";
   return "danger";
 }
 
 /** How a workflow step's state reads in a run's step list. */
 export function stepStatusTone(status: string): StatusTone {
   if (status === "succeeded") return "success";
+  if (status === "waiting") return "warning";
   if (status === "failed" || status === "timed_out") return "danger";
   return "neutral";
 }
@@ -157,4 +159,19 @@ export function sessionVisibility(session: {
     );
   }
   return notes.length === 0 ? undefined : notes.join(" ");
+}
+
+/**
+ * The muted line under a step's name: the outcome a version 2 step reported, then why it failed.
+ * A version 1 step has no outcome, so its line is the failure alone.
+ */
+export function stepSecondary(step: {
+  outcome: string | null;
+  failureReason: string | null;
+}): string | undefined {
+  const parts = [
+    step.outcome === null ? null : `Outcome: ${step.outcome}`,
+    step.failureReason,
+  ].filter((part) => part !== null);
+  return parts.length === 0 ? undefined : parts.join(" · ");
 }
