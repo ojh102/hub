@@ -16,6 +16,7 @@ import type {
   ProviderIntegrationRegistration,
   ProviderRegistration,
 } from "./providers/registration.js";
+import { createGitHubWorkflowIntegration } from "./integrations/github/index.js";
 import { createExecutionAuthority } from "./execution-authority/index.js";
 import type { ExecutionAuthority } from "./execution-authority/index.js";
 import {
@@ -45,6 +46,7 @@ export interface ApplicationCompositionOptions {
   publicBaseUrl?: string;
   completionTokenSecret?: string;
   testTriggerRoutes?: boolean;
+  enableTestWorkflowIntegration?: boolean;
   daemonConnections?: DaemonConnections;
   close(): Promise<void>;
 }
@@ -85,6 +87,7 @@ async function createOwnedApplicationRuntime(
     connectionsForProject,
     integrations,
   );
+  const workflowIntegrations = createWorkflowIntegrations(integrations);
   const integrationTools: IntegrationToolHandlers = {};
   const outputRegistry = new OutputExecutorRegistry();
   for (const registration of registrations) {
@@ -97,6 +100,8 @@ async function createOwnedApplicationRuntime(
     entitlements: options.entitlements,
     providerFactories: registrations.flatMap((registration) => registration.triggerProviders),
     ...(executionAuthority === undefined ? {} : { executionAuthority }),
+    workflowIntegrations,
+    enableTestWorkflowIntegration: Boolean(options.enableTestWorkflowIntegration),
     attachmentResolvers: Object.fromEntries(
       registrations.flatMap((registration) =>
         registration.attachment === undefined
@@ -355,6 +360,7 @@ function triggerDashboardFor(
         options.auth,
         hub.agentValidator,
         options.publicBaseUrl,
+        { enabledIntegrations: hub.enabledIntegrations },
       );
 }
 
@@ -428,6 +434,17 @@ function createConnectionsForProject(
     }
     return integration.resolve(projectId, connectionSlug, value, context);
   };
+}
+
+function createWorkflowIntegrations(
+  integrations: ReadonlyMap<string, ProviderIntegrationRegistration>,
+) {
+  const githubWorkflowClient = [...integrations.values()].find(
+    (integration) => integration.githubWorkflowClient !== undefined,
+  )?.githubWorkflowClient;
+  return githubWorkflowClient === undefined
+    ? []
+    : [createGitHubWorkflowIntegration({ client: githubWorkflowClient })];
 }
 
 function createRuntimeExecutionAuthority(

@@ -32,6 +32,7 @@ import {
 import { composeEntitlements, type ComposedEntitlements } from "./auth/entitlements.js";
 import { readInstanceAuthPolicy } from "./auth/instance-policy.js";
 import { readSocialSignIn, type SocialSignIn } from "./auth/social-sign-in.js";
+import { readTurnstile, type Turnstile } from "./auth/turnstile.js";
 import { createRuntimeConfiguration } from "./runtime-configuration/index.js";
 import { CompositionResources } from "./composition-resources.js";
 import {
@@ -121,6 +122,7 @@ async function createProductionRuntime(): Promise<ApplicationRuntime> {
       invitationMailer,
       accountMailer,
       readSocialSignIn(process.env),
+      readTurnstile(process.env),
     );
     resources.own(() => auth.close());
     await auth.initialize?.();
@@ -164,6 +166,7 @@ async function createProductionRuntime(): Promise<ApplicationRuntime> {
       providerApplications,
       publicBaseUrl: identity.appUrl,
       completionTokenSecret: identity.authSecret,
+      enableTestWorkflowIntegration: config.enableTestWorkflowIntegration === true,
       close: () => resources.close(),
     });
     await activateProviderApplicationsAtStartup({
@@ -195,6 +198,7 @@ function createProductionAuthServer(
   invitationMailer: ReturnType<typeof createInvitationMailer> | undefined,
   accountMailer: ReturnType<typeof createAccountMailer> | undefined,
   socialSignIn: SocialSignIn,
+  turnstile: Turnstile | undefined,
 ) {
   return createAuthServer({
     database,
@@ -207,6 +211,7 @@ function createProductionAuthServer(
     ...(invitationMailer === undefined ? {} : { invitationMailer }),
     ...(accountMailer === undefined ? {} : { accountMailer }),
     socialSignIn,
+    ...(turnstile === undefined ? {} : { turnstile }),
     // Hosted: new organizations are stamped with the Free plan and stay on it until someone buys
     // a plan. Self-hosted keeps the unlimited default and never touches Stripe.
     ...(billing === null
@@ -267,6 +272,7 @@ function loadRuntimeConfig(): RuntimeConfig {
     bind: process.env["PASEO_HUB_BIND"] ?? "0.0.0.0",
     ...(trustedClientIpHeader === undefined ? {} : { trustedClientIpHeader }),
     authPolicy: readInstanceAuthPolicy(process.env),
+    enableTestWorkflowIntegration: process.env["HUB_ENABLE_TEST_INTEGRATION"] === "1",
   };
 }
 

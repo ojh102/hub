@@ -17,6 +17,7 @@ export class TriggerDashboard {
     private readonly auth: AuthServer,
     private readonly agentValidator: DaemonAgentConfigurationValidator,
     private readonly publicBaseUrl?: string,
+    private readonly options: { readonly enabledIntegrations?: ReadonlySet<string> } = {},
   ) {}
 
   async snapshot(request: Request, organizationSlug: string) {
@@ -27,6 +28,7 @@ export class TriggerDashboard {
       this.database,
       tenant.organization.id,
       this.agentValidator,
+      this.options,
     );
     const [triggers, daemons, connections, webhooks, lastRuns] = await Promise.all([
       store.list(),
@@ -117,6 +119,7 @@ export class TriggerDashboard {
       this.database,
       tenant.organization.id,
       this.agentValidator,
+      this.options,
     ).save({
       ...(input.triggerId === undefined ? {} : { triggerId: input.triggerId }),
       yaml: input.yaml,
@@ -138,7 +141,7 @@ async function triggerView(
     lastRun === undefined
       ? null
       : { status: lastRun.status, receivedAt: lastRun.receivedAt.toISOString() };
-  if (trigger.format === "legacy_multistep") {
+  if (trigger.format === "legacy_multistep" || trigger.format === "workflow_v2") {
     return {
       id: trigger.id,
       name: trigger.name,
@@ -146,7 +149,8 @@ async function triggerView(
       format: trigger.format,
       yaml: revision.yaml,
       updatedAt: trigger.updatedAt.toISOString(),
-      blockers: stringArray(evidence?.["conversionBlockers"]),
+      blockers:
+        trigger.format === "legacy_multistep" ? stringArray(evidence?.["conversionBlockers"]) : [],
       draft: null,
       event,
       provider,

@@ -1,7 +1,10 @@
 import { randomUUID } from "node:crypto";
+import type { ApiKeyScope } from "../auth/api-key-contract.js";
+import type { OperationAuthorization } from "../auth/api-keys.js";
 import type { OperationAuthenticator } from "../auth/operation-auth.js";
 import { isDatabaseUnavailableError } from "../db/errors.js";
 import { reportFailure } from "../failures/index.js";
+import { parseMockSignalRequest, type MockSignalRequest } from "../integrations/mock/index.js";
 import type {
   DispatchManualRunResult,
   InstallConfigurationResult,
@@ -65,17 +68,49 @@ export type PublicApiComposition =
   | { status: "enabled"; authenticator: OperationAuthenticator }
   | { status: "unavailable" };
 
+export interface PublicApiOptions {
+  readonly enqueueMockSignal?: (
+    organizationId: string,
+    input: MockSignalRequest,
+  ) => Promise<{ readonly matchedRuns: number }>;
+}
+
+const MOCK_SIGNALS_PATH = "/api/v1/workflows/mock-signals";
+
 export function createPublicApi(
   composition: PublicApiComposition,
   operations: PublicOperations | null,
+  options?: PublicApiOptions,
 ): PublicApi {
   if (composition.status === "enabled" && operations === null) {
     throw new Error("enabled public API requires application operations");
   }
+  const enqueueMockSignal = options?.enqueueMockSignal;
   return {
     handle(request) {
       const url = new URL(request.url);
       const requestId = request.headers.get("x-request-id")?.trim() || randomUUID();
+      if (url.pathname === MOCK_SIGNALS_PATH && enqueueMockSignal !== undefined) {
+        if (request.method.toUpperCase() !== "POST") {
+          const response = problem(
+            requestId,
+            405,
+            "method_not_allowed",
+            "Method not allowed",
+            "Use one of the methods listed in the Allow response header.",
+          );
+          response.headers.set("allow", "POST");
+          return Promise.resolve(response);
+        }
+        return runWithErrorBoundary(
+          "public-api.mockSignals",
+          requestId,
+          composition,
+          operations,
+          (authenticator) =>
+            executeMockSignal(request, requestId, authenticator, enqueueMockSignal),
+        );
+      }
       const pathRoutes = publicOperationManifest.filter((route) => route.path === url.pathname);
       if (pathRoutes.length === 0) {
         return Promise.resolve(
@@ -119,12 +154,28 @@ export function createPublicApi(
   };
 }
 
-async function executeSafely(
+function executeSafely(
   id: PublicOperationId,
   request: Request,
   requestId: string,
   composition: PublicApiComposition,
   operations: PublicOperations | null,
+): Promise<Response> {
+  return runWithErrorBoundary(
+    `public-api.${id}`,
+    requestId,
+    composition,
+    operations,
+    (authenticator, ops) => execute(id, request, requestId, authenticator, ops),
+  );
+}
+
+async function runWithErrorBoundary(
+  operationName: string,
+  requestId: string,
+  composition: PublicApiComposition,
+  operations: PublicOperations | null,
+  run: (authenticator: OperationAuthenticator, operations: PublicOperations) => Promise<Response>,
 ): Promise<Response> {
   try {
     if (composition.status === "unavailable" || operations === null) {
@@ -136,12 +187,12 @@ async function executeSafely(
         "Public API authentication or storage is currently unavailable.",
       );
     }
-    return await execute(id, request, requestId, composition.authenticator, operations);
+    return await run(composition.authenticator, operations);
   } catch (error) {
     reportFailure(
       error,
       {
-        operation: `public-api.${id}`,
+        operation: operationName,
         component: "public-api",
         requestId,
         status: isDatabaseUnavailableError(error) ? 503 : 500,
@@ -159,6 +210,87 @@ async function executeSafely(
   }
 }
 
+async function authorizeRequest(
+  authenticator: OperationAuthenticator,
+  request: Request,
+  scope: ApiKeyScope,
+  requestId: string,
+): Promise<
+  | { readonly ok: true; readonly access: OperationAuthorization }
+  | { readonly ok: false; readonly response: Response }
+> {
+  let authorization;
+  try {
+    authorization = await authenticator.authorize(request, scope);
+  } catch (error) {
+    if (!isDatabaseUnavailableError(error)) throw error;
+    return {
+      ok: false,
+      response: problem(
+        requestId,
+        503,
+        "authentication_unavailable",
+        "Authentication unavailable",
+        "Bearer-credential authentication is currently unavailable. Retry the request later.",
+      ),
+    };
+  }
+  if (authorization.status === "unauthorized") {
+    return {
+      ok: false,
+      response: problem(
+        requestId,
+        401,
+        "unauthorized",
+        "Authentication required",
+        "Provide an active Paseo organization credential in the Authorization: Bearer header.",
+      ),
+    };
+  }
+  if (authorization.status === "forbidden") {
+    return {
+      ok: false,
+      response: problem(
+        requestId,
+        403,
+        "insufficient_scope",
+        "Insufficient scope",
+        `This operation requires the ${scope} scope.`,
+      ),
+    };
+  }
+  return { ok: true, access: authorization.access };
+}
+
+async function executeMockSignal(
+  request: Request,
+  requestId: string,
+  authenticator: OperationAuthenticator,
+  enqueueMockSignal: NonNullable<PublicApiOptions["enqueueMockSignal"]>,
+): Promise<Response> {
+  const auth = await authorizeRequest(authenticator, request, "runs:dispatch", requestId);
+  if (!auth.ok) return auth.response;
+  const parsedBody = await readJson(request);
+  if (!parsedBody.success) {
+    return problem(
+      requestId,
+      400,
+      "invalid_json",
+      "Invalid JSON",
+      "Send a JSON request body using Content-Type: application/json.",
+    );
+  }
+  const parsed = parseMockSignalRequest(parsedBody.value);
+  if (!parsed.success) {
+    return validationProblem(requestId, parsed.error.issues);
+  }
+  const result = await enqueueMockSignal(auth.access.organizationId, parsed.data);
+  return Response.json(
+    { ok: true, matchedRuns: result.matchedRuns },
+    { status: 200, headers: { "x-request-id": requestId } },
+  );
+}
+
 async function execute(
   id: PublicOperationId,
   request: Request,
@@ -167,39 +299,9 @@ async function execute(
   operations: PublicOperations,
 ): Promise<Response> {
   const definition = publicOperation(id);
-  const scope = definition.scope;
-  let authorization;
-  try {
-    authorization = await authenticator.authorize(request, scope);
-  } catch (error) {
-    if (!isDatabaseUnavailableError(error)) throw error;
-    return problem(
-      requestId,
-      503,
-      "authentication_unavailable",
-      "Authentication unavailable",
-      "Bearer-credential authentication is currently unavailable. Retry the request later.",
-    );
-  }
-  if (authorization.status === "unauthorized") {
-    return problem(
-      requestId,
-      401,
-      "unauthorized",
-      "Authentication required",
-      "Provide an active Paseo organization credential in the Authorization: Bearer header.",
-    );
-  }
-  if (authorization.status === "forbidden") {
-    return problem(
-      requestId,
-      403,
-      "insufficient_scope",
-      "Insufficient scope",
-      `This operation requires the ${scope} scope.`,
-    );
-  }
-  const access: PublicAuthorization = authorization.access;
+  const auth = await authorizeRequest(authenticator, request, definition.scope, requestId);
+  if (!auth.ok) return auth.response;
+  const access: PublicAuthorization = auth.access;
   let input: unknown;
   if (definition.requestSchema !== undefined) {
     const parsedBody = await readJson(request);
@@ -558,6 +660,14 @@ function manualRunResponse(requestId: string, result: DispatchManualRunResult): 
         "Run not dispatched",
         "The durable event exists but no matching run is available yet. Retry with the same deliveryKey.",
       );
+    case "subject_run_active":
+      return problem(
+        requestId,
+        409,
+        "dispatch_conflict",
+        "Run not dispatched",
+        "An active run already exists for this subject, so the workflow ignored this dispatch. Dispatch again after that run finishes.",
+      );
     case "infrastructure_unavailable":
       return infrastructureProblem(requestId);
   }
@@ -700,19 +810,22 @@ function isValidationResult(result: PublicOperationResult): result is ValidateCo
   ].includes(result.status);
 }
 
+const MANUAL_RUN_STATUSES = {
+  dispatched: true,
+  project_not_found: true,
+  actor_forbidden: true,
+  daemon_offline: true,
+  expected_configuration_not_current: true,
+  configuration_not_found: true,
+  trigger_not_found: true,
+  invalid_input: true,
+  dispatch_conflict: true,
+  subject_run_active: true,
+  infrastructure_unavailable: true,
+} satisfies Record<DispatchManualRunResult["status"], true>;
+
 function isManualRunResult(result: PublicOperationResult): result is DispatchManualRunResult {
-  return [
-    "dispatched",
-    "project_not_found",
-    "actor_forbidden",
-    "daemon_offline",
-    "expected_configuration_not_current",
-    "configuration_not_found",
-    "trigger_not_found",
-    "invalid_input",
-    "dispatch_conflict",
-    "infrastructure_unavailable",
-  ].includes(result.status);
+  return Object.hasOwn(MANUAL_RUN_STATUSES, result.status);
 }
 
 function isEnrollmentResult(result: PublicOperationResult): result is IssueEnrollmentTokenResult {

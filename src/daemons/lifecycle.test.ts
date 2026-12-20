@@ -104,7 +104,6 @@ describe("durable Hub action acknowledgement state", () => {
         triggerContext: {},
         outputContext: {},
         configurationRevisionId: "revision-reconnect",
-        hubConfig: {},
       };
       await database.insertAgentExecution({
         id: EXECUTION_ID,
@@ -211,7 +210,6 @@ describe("durable Hub action acknowledgement state", () => {
       daemonId: TEST_DAEMON_ID,
       idempotencyKey: "runner-lost-response",
       serverId: "server-lost-response",
-      daemonPublicKey: "public-key",
       credentialVerifier: "credential-verifier",
       permissions: ["hub.execute"],
       now: new Date("2026-01-01T00:00:00.000Z"),
@@ -691,7 +689,6 @@ function daemonRecord(): DaemonRecord {
     slug: "daemon-lifecycle",
     machineId: "machine-lifecycle",
     serverId: "server-lifecycle",
-    daemonPublicKey: "public-key",
     credentialVerifier: "verifier",
     permissions: ["hub.execute"],
     registeredByApiKeyId: null,

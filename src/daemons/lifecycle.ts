@@ -8,18 +8,19 @@ import {
   verifyAgentExecutionCompletionToken,
 } from "../agent-executions/completion-token.js";
 import { createHash, randomUUID } from "node:crypto";
-import type {
-  AgentExecutionRecord,
-  AgentExecutionHubFinishExecutionStatus,
-  Database,
-  DaemonRecord,
-  HubAction,
-  TransitionAgentExecutionFields,
-  TransitionAgentExecutionResult,
-  AcceptedTriggerRunRecord,
-  TriggerRunRecord,
-  WorkflowDeadlineKind,
-  WorkflowAgentCompletionInput,
+import {
+  hubActionForFailedExecution,
+  type AgentExecutionRecord,
+  type AgentExecutionHubFinishExecutionStatus,
+  type Database,
+  type DaemonRecord,
+  type HubAction,
+  type TransitionAgentExecutionFields,
+  type TransitionAgentExecutionResult,
+  type AcceptedTriggerRunRecord,
+  type TriggerRunRecord,
+  type WorkflowDeadlineKind,
+  type WorkflowAgentCompletionInput,
 } from "../db/types.js";
 import {
   DEFAULT_STARTUP_TIMEOUT_MS,
@@ -248,7 +249,19 @@ export class DaemonDispatchLifecycle {
   }
 
   async notifyWorkflowRunTerminal(run: TriggerRunRecord): Promise<TriggerProviderReactionState> {
-    if (run.outcome !== "accepted" || run.status === "running") return null;
+    if (
+      run.outcome !== "accepted" ||
+      run.status === "running" ||
+      run.status === "queued" ||
+      run.status === "waiting" ||
+      run.status === "paused"
+    ) {
+      return null;
+    }
+    // Superseded / user-cancelled runs stay silent; whole-run timeouts still notify failure.
+    if (run.status === "cancelled" && run.failureReason !== "whole_run_timeout") {
+      return run.reactionState;
+    }
     const provider = this.findProviderForTriggerContext(run.triggerContext);
     if (provider === undefined) return run.reactionState;
     if (run.status === "succeeded") {
@@ -1910,9 +1923,9 @@ function deriveHubAction(
   execution: AgentExecutionRecord,
   status: "succeeded" | "failed",
 ): HubAction | null {
+  if (status === "failed") return hubActionForFailedExecution(execution);
   if (execution.daemonId === null) return null;
-  if (execution.launchIntent?.autoArchive === true) return "archive";
-  return status === "failed" ? "interrupt" : null;
+  return execution.launchIntent?.autoArchive === true ? "archive" : null;
 }
 
 function isInterruptedAgentState(state: { status: AgentStatus }): boolean {
@@ -1981,7 +1994,7 @@ async function buildCreateAgentOptions(
       ? {}
       : { providerOptions: structuredClone(intent.agent.options) }),
     cwd: intent.environment.cwd,
-    env: buildAgentEnv(intent, materializedEnv),
+    env: { ...materializedEnv },
     mcpServers: {
       hub: buildExecutionCapabilityMcpServer(hubExecutionEnv),
     },
@@ -2017,18 +2030,6 @@ export function executionWorkspaceTitle(
   const title =
     authored.length > 0 ? authored : `Hub · ${intent.triggerName} · ${executionId.slice(0, 8)}`;
   return title.slice(0, MAX_EXPLICIT_AGENT_TITLE_CHARS).trim();
-}
-
-function buildAgentEnv(
-  intent: LaunchMachineIntent,
-  materializedEnv: Readonly<Record<string, string>>,
-): Record<string, string> {
-  return {
-    ...materializedEnv,
-    PASEO_AGENT_PROVIDER: intent.agent.provider,
-    ...(intent.agent.mode === undefined ? {} : { PASEO_AGENT_MODE: intent.agent.mode }),
-    PASEO_HUB_CONFIG_JSON: JSON.stringify(intent.hubConfig),
-  };
 }
 
 function optionalDeliveryId(triggerContext: unknown): { deliveryId?: string } {
